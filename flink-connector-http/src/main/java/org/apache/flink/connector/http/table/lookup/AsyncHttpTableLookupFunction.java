@@ -53,6 +53,9 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
     /** Thread pool for publishing data to Flink. */
     private transient ExecutorService publishingThreadPool;
 
+    /** Singleton scheduler for orphan-future guard timers (one per TM slot, not per request). */
+    private transient java.util.concurrent.ScheduledExecutorService orphanGuardScheduler;
+
     @Override
     public void open(FunctionContext context) throws Exception {
         super.open(context);
@@ -88,12 +91,61 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
                         new ExecutorThreadFactory(
                                 "http-async-publishing-worker",
                                 ThreadUtils.LOGGING_EXCEPTION_HANDLER));
+
+        // v3: single shared scheduler for all orphan-guard timers; never leaks threads.
+        orphanGuardScheduler =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                        new org.apache.flink.util.concurrent.ExecutorThreadFactory(
+                                "http-async-lookup-orphan-guard"));
     }
 
     @Override
     public CompletableFuture<Collection<RowData>> asyncLookup(RowData keyRow) {
         CompletableFuture<Collection<RowData>> future = new CompletableFuture<>();
-        future.completeAsync(() -> decorate.lookup(keyRow), pullingThreadPool);
+
+        // v3: run the polling task under a hard watchdog. The JDK HttpClient can block
+        // indefinitely while acquiring/reusing pooled connections (per-request timeout does
+        // not cover the connection-acquisition phase), which starves the whole pulling pool
+        // and stalls the ordered async wait queue while the job still looks RUNNING.
+        // Future.cancel(true) interrupts the blocked send() so the thread returns to the pool.
+        java.time.Duration timeout = getRequestTimeout();
+        if (!java.time.Duration.ZERO.equals(timeout)) {
+            java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>> running =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            try {
+                running.set(
+                        pullingThreadPool.submit(
+                                () -> {
+                                    try {
+                                        future.complete(decorate.lookup(keyRow));
+                                    } catch (Throwable t) {
+                                        future.completeExceptionally(t);
+                                    }
+                                }));
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                future.completeExceptionally(e);
+            }
+            orphanGuardScheduler.schedule(
+                    () -> {
+                        java.util.concurrent.Future<?> f = running.get();
+                        if (f != null && !f.isDone()) {
+                            log.error(
+                                    "Http lookup polling task did not complete within request "
+                                            + "timeout {}; interrupting the polling thread to keep "
+                                            + "the pulling pool alive.",
+                                    timeout);
+                            f.cancel(true);
+                            future.completeExceptionally(
+                                    new java.util.concurrent.TimeoutException(
+                                            "Http async lookup orphaned beyond request timeout "
+                                                    + timeout));
+                        }
+                    },
+                    timeout.toMillis(),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        } else {
+            future.completeAsync(() -> decorate.lookup(keyRow), pullingThreadPool);
+        }
 
         // We don't want to use ForkJoinPool at all. We are using a different thread pool
         // for publishing here intentionally to avoid thread starvation.
@@ -111,33 +163,6 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
                     }
                 },
                 publishingThreadPool);
-        // Orphan-future guard: if the polling future never completes (e.g. the underlying
-        // HTTP client loses a connection without surfacing an error), the async wait queue
-        // head blocks forever and the whole lookup stalls while the job looks RUNNING.
-        // Complete exceptionally after the request timeout so the queue drains and rows
-        // keep flowing; continue-on-error semantics turn this into a failed lookup row.
-        java.time.Duration timeout = getRequestTimeout();
-        if (!java.time.Duration.ZERO.equals(timeout)) {
-            java.util.concurrent.ScheduledExecutorService cleaner =
-                    java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
-                            r -> new Thread(r, "http-async-lookup-orphan-guard"));
-            cleaner.schedule(
-                    () -> {
-                        if (!resultFuture.isDone()) {
-                            log.error(
-                                    "Http async lookup did not complete within request timeout "
-                                            + "{}; failing the future to keep the wait queue flowing.",
-                                    timeout);
-                            resultFuture.completeExceptionally(
-                                    new java.util.concurrent.TimeoutException(
-                                            "Http async lookup orphaned beyond request timeout "
-                                                    + timeout));
-                        }
-                        cleaner.shutdown();
-                    },
-                    timeout.toMillis(),
-                    java.util.concurrent.TimeUnit.MILLISECONDS);
-        }
         return resultFuture;
     }
 
@@ -176,6 +201,9 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
         }
         if (pullingThreadPool != null) {
             pullingThreadPool.shutdownNow();
+        }
+        if (orphanGuardScheduler != null) {
+            orphanGuardScheduler.shutdownNow();
         }
         decorate.close();
         super.close();
