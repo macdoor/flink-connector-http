@@ -111,7 +111,51 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
                     }
                 },
                 publishingThreadPool);
+        // Orphan-future guard: if the polling future never completes (e.g. the underlying
+        // HTTP client loses a connection without surfacing an error), the async wait queue
+        // head blocks forever and the whole lookup stalls while the job looks RUNNING.
+        // Complete exceptionally after the request timeout so the queue drains and rows
+        // keep flowing; continue-on-error semantics turn this into a failed lookup row.
+        java.time.Duration timeout = getRequestTimeout();
+        if (!java.time.Duration.ZERO.equals(timeout)) {
+            java.util.concurrent.ScheduledExecutorService cleaner =
+                    java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                            r -> new Thread(r, "http-async-lookup-orphan-guard"));
+            cleaner.schedule(
+                    () -> {
+                        if (!resultFuture.isDone()) {
+                            log.error(
+                                    "Http async lookup did not complete within request timeout "
+                                            + "{}; failing the future to keep the wait queue flowing.",
+                                    timeout);
+                            resultFuture.completeExceptionally(
+                                    new java.util.concurrent.TimeoutException(
+                                            "Http async lookup orphaned beyond request timeout "
+                                                    + timeout));
+                        }
+                        cleaner.shutdown();
+                    },
+                    timeout.toMillis(),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
         return resultFuture;
+    }
+
+    private java.time.Duration getRequestTimeout() {
+        try {
+            org.apache.flink.configuration.ReadableConfig config =
+                    decorate.getOptions().getReadableConfig();
+            if (config == null) {
+                return java.time.Duration.ZERO;
+            }
+            java.time.Duration d =
+                    config.get(
+                            org.apache.flink.connector.http.table.lookup.HttpLookupConnectorOptions
+                                    .SOURCE_LOOKUP_REQUEST_TIMEOUT);
+            return d == null ? java.time.Duration.ZERO : d;
+        } catch (Exception e) {
+            return java.time.Duration.ZERO;
+        }
     }
 
     public LookupRow getLookupRow() {
@@ -124,8 +168,15 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
 
     @Override
     public void close() throws Exception {
-        this.publishingThreadPool.shutdownNow();
-        this.pullingThreadPool.shutdownNow();
+        // Guard against close-before-open: transient pools are only created in open().
+        // Without this guard, a job cancelled during initialization fails the whole
+        // TaskManager with an NPE in the exception handler (publishingThreadPool is null).
+        if (publishingThreadPool != null) {
+            publishingThreadPool.shutdownNow();
+        }
+        if (pullingThreadPool != null) {
+            pullingThreadPool.shutdownNow();
+        }
         decorate.close();
         super.close();
     }
