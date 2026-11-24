@@ -94,7 +94,8 @@ class HttpTableLookupFunctionTest {
         assertThat(lookupFunction.lookup(GenericRowData.of(KEY)))
                 .singleElement(type(GenericRowData.class))
                 .returns(4, GenericRowData::getArity)
-                .returns(null, row -> row.getField(0))
+                // R1g: join keys are backfilled into the candidate row (BIGINT-key swallow fix)
+                .returns(KEY, row -> row.getField(0))
                 .returns(null, row -> row.getField(1))
                 .returns(null, row -> row.getField(2))
                 .returns(StringData.fromString(completionState.name()), row -> row.getField(3));

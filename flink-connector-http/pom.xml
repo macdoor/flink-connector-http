@@ -233,6 +233,13 @@ under the License.
             <scope>test</scope>
         </dependency>
 
+        <!-- MiniClusterExtension for the ITCASE_USE_MINICLUSTER architecture rule -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-test-utils</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-streaming-java</artifactId>

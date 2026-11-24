@@ -109,45 +109,44 @@ public class HttpTableLookupFunction extends LookupFunction {
         }
         int physicalArity = -1;
 
-        GenericRowData producedRow = null;
-        // grab the actual data if there is any from the response and populate the producedRow with
-        // it
-        if (!httpCollector.isEmpty()) {
-            GenericRowData physicalRow = (GenericRowData) httpCollector.iterator().next();
-            physicalArity = physicalRow.getArity();
-            producedRow =
-                    new GenericRowData(physicalRow.getRowKind(), physicalArity + metadataArity);
-            // Build a map of lookup table field names to their typed values from keyRow
-            // Only process top-level single-value join keys
-            Map<String, Object> joinKeyValues = new HashMap<>();
-            for (LookupSchemaEntry<RowData> entry : lookupRow.getLookupEntries()) {
-                // Only handle top-level single value entries (not nested RowTypeLookupSchemaEntry)
-                if (entry instanceof RowDataSingleValueLookupSchemaEntry) {
-                    RowDataSingleValueLookupSchemaEntry singleEntry =
-                            (RowDataSingleValueLookupSchemaEntry) entry;
-                    try {
-                        // Get the typed value directly from keyRow using fieldGetter
-                        Object typedValue = singleEntry.fieldGetter.getFieldOrNull(keyRow);
-                        if (typedValue != null) {
-                            // Get the lookup table field name from LookupArg
-                            List<LookupArg> lookupArgs = entry.convertToLookupArg(keyRow);
-                            for (LookupArg lookupArg : lookupArgs) {
-                                // Map lookup table field name to typed value
-                                joinKeyValues.put(lookupArg.getArgName(), typedValue);
-                            }
+        List<String> physicalFieldNames =
+                TableSourceHelper.getFieldNames(physicalRowDataType.getLogicalType());
+        Map<String, Object> joinKeyValues = new HashMap<>();
+        for (LookupSchemaEntry<RowData> entry : lookupRow.getLookupEntries()) {
+            // Only handle top-level single value entries (not nested RowTypeLookupSchemaEntry)
+            if (entry instanceof RowDataSingleValueLookupSchemaEntry) {
+                RowDataSingleValueLookupSchemaEntry singleEntry =
+                        (RowDataSingleValueLookupSchemaEntry) entry;
+                try {
+                    // Get the typed value directly from keyRow using fieldGetter
+                    Object typedValue = singleEntry.fieldGetter.getFieldOrNull(keyRow);
+                    if (typedValue != null) {
+                        // Get the lookup table field name from LookupArg
+                        List<LookupArg> lookupArgs = entry.convertToLookupArg(keyRow);
+                        for (LookupArg lookupArg : lookupArgs) {
+                            // Map lookup table field name to typed value
+                            joinKeyValues.put(lookupArg.getArgName(), typedValue);
                         }
-                    } catch (Exception e) {
-                        log.warn(
-                                "Failed to extract join key value for field: {}",
-                                entry.getFieldName(),
-                                e);
                     }
+                } catch (Exception e) {
+                    log.warn(
+                            "Failed to extract join key value for field: {}",
+                            entry.getFieldName(),
+                            e);
                 }
             }
+        }
 
-            // Get physical row field names to match positions
-            List<String> physicalFieldNames =
-                    TableSourceHelper.getFieldNames(physicalRowDataType.getLogicalType());
+        // Emit EVERY row the service returned (array fan-out). The client layer already parses
+        // 'result-type'='array' responses into one RowData per element (deserializeArray), but
+        // FLINK-38465's metadata rewrite (8c36d97) regressed this path to first-row-only via
+        // iterator().next() — every element after the first was silently dropped. Restore the
+        // pass-through the donation (330d0b4) had: one produced row per collected row.
+        for (RowData collected : httpCollector) {
+            GenericRowData physicalRow = (GenericRowData) collected;
+            physicalArity = physicalRow.getArity();
+            GenericRowData producedRow =
+                    new GenericRowData(physicalRow.getRowKind(), physicalArity + metadataArity);
 
             // Copy fields from physicalRow to producedRow, populating null join keys
             for (int pos = 0; pos < physicalArity; pos++) {
@@ -167,19 +166,54 @@ public class HttpTableLookupFunction extends LookupFunction {
                 }
                 producedRow.setField(pos, value);
             }
+            // add any metadata (per-call values: identical for every row of this response)
+            for (int metadataPos = 0; metadataPos < metadataArity; metadataPos++) {
+                producedRow.setField(
+                        physicalArity + metadataPos,
+                        metadataConverters[metadataPos].read(httpRowDataWrapper));
+            }
+            outputList.add(producedRow);
         }
         // if there was no data, create an empty producedRow
-        if (producedRow == null) {
+        if (outputList.isEmpty()) {
             physicalArity = physicalRowDataType.getChildren().size();
-            producedRow = new GenericRowData(RowKind.INSERT, physicalArity + metadataArity);
+            GenericRowData producedRow =
+                    new GenericRowData(RowKind.INSERT, physicalArity + metadataArity);
+            // Backfill the join-key values into the candidate row (same semantics as the
+            // with-data path above). Without this, the candidate row carries NULL keys and the
+            // join condition re-validation (a.k1 = l.k1 on NULL -> UNKNOWN) silently filters it
+            // out whenever the planner keeps the key predicate in the join condition — observed
+            // with BIGINT key columns (STRING keys happened to pass because the planner pruned
+            // the key predicate in those plans). Empty-200/failed calls then collapsed into a
+            // bare lookup miss despite declared metadata columns.
+            for (LookupSchemaEntry<RowData> entry : lookupRow.getLookupEntries()) {
+                if (entry instanceof RowDataSingleValueLookupSchemaEntry) {
+                    RowDataSingleValueLookupSchemaEntry singleEntry =
+                            (RowDataSingleValueLookupSchemaEntry) entry;
+                    try {
+                        Object typedValue = singleEntry.fieldGetter.getFieldOrNull(keyRow);
+                        if (typedValue != null) {
+                            int keyPos = physicalFieldNames.indexOf(entry.getFieldName());
+                            if (keyPos >= 0 && keyPos < physicalArity) {
+                                producedRow.setField(keyPos, typedValue);
+                            }
+                        }
+                    } catch (Exception e) {
+                        log.warn(
+                                "Failed to backfill join key value for field: {}",
+                                entry.getFieldName(),
+                                e);
+                    }
+                }
+            }
+            // add any metadata
+            for (int metadataPos = 0; metadataPos < metadataArity; metadataPos++) {
+                producedRow.setField(
+                        physicalArity + metadataPos,
+                        metadataConverters[metadataPos].read(httpRowDataWrapper));
+            }
+            outputList.add(producedRow);
         }
-        // add any metadata
-        for (int metadataPos = 0; metadataPos < metadataArity; metadataPos++) {
-            producedRow.setField(
-                    physicalArity + metadataPos,
-                    metadataConverters[metadataPos].read(httpRowDataWrapper));
-        }
-        outputList.add(producedRow);
         return outputList;
     }
 }

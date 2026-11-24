@@ -137,8 +137,14 @@ public class HttpLookupConnectorOptions {
     public static final ConfigOption<Duration> SOURCE_LOOKUP_CONNECTION_TIMEOUT =
             ConfigOptions.key(SOURCE_CONNECTION_TIMEOUT)
                     .durationType()
-                    .noDefaultValue()
-                    .withDescription("Http client connection timeout.");
+                    .defaultValue(Duration.ofSeconds(10))
+                    .withDescription(
+                            "Http client connection timeout. If not set, defaults to 10 seconds. "
+                                    + "This must stay finite: the JDK HttpClient applies the per-request "
+                                    + "timeout only after a connection is acquired, so an unlimited "
+                                    + "connection-acquisition phase can block polling threads forever "
+                                    + "(connection-pool exhaustion stalls the whole async lookup while "
+                                    + "the job still looks RUNNING).");
 
     /**
      * HTTP request timeout for lookup source. Controls how long the HTTP client waits for a
