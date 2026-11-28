@@ -135,10 +135,35 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
                                             + "the pulling pool alive.",
                                     timeout);
                             f.cancel(true);
-                            future.completeExceptionally(
+                            java.util.concurrent.TimeoutException timeoutException =
                                     new java.util.concurrent.TimeoutException(
                                             "Http async lookup orphaned beyond request timeout "
-                                                    + timeout));
+                                                    + timeout);
+                            if (continueOnError()) {
+                                // v4: surface the timeout as an error row (call_completion_state
+                                // = EXCEPTION + error-string metadata) instead of failing the
+                                // async operator — slow backends (e.g. LLM inference over very
+                                // large prompts) then cost one recorded row, not a job restart.
+                                try {
+                                    java.util.Collection<RowData> errorRows =
+                                            decorate.lookupError(
+                                                    keyRow, timeoutException.getMessage());
+                                    if (errorRows.isEmpty()) {
+                                        // no metadata columns declared: cannot record the
+                                        // timeout, keep the legacy fail-fast behaviour
+                                        future.completeExceptionally(timeoutException);
+                                    } else {
+                                        future.complete(errorRows);
+                                    }
+                                } catch (Exception rowBuildFailure) {
+                                    log.warn(
+                                            "Failed to build timeout error row; failing the lookup",
+                                            rowBuildFailure);
+                                    future.completeExceptionally(timeoutException);
+                                }
+                            } else {
+                                future.completeExceptionally(timeoutException);
+                            }
                         }
                     },
                     timeout.toMillis(),
@@ -164,6 +189,15 @@ public class AsyncHttpTableLookupFunction extends AsyncLookupFunction {
                 },
                 publishingThreadPool);
         return resultFuture;
+    }
+
+    /** Whether the lookup is configured to keep going on HTTP errors (continue-on-error). */
+    private boolean continueOnError() {
+        Object raw =
+                decorate.getOptions()
+                        .getProperties()
+                        .get(org.apache.flink.connector.http.config.HttpConnectorConfigConstants.CONTINUE_ON_ERROR);
+        return Boolean.parseBoolean(String.valueOf(raw));
     }
 
     private java.time.Duration getRequestTimeout() {

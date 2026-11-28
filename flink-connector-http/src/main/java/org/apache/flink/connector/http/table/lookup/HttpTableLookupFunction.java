@@ -97,10 +97,14 @@ public class HttpTableLookupFunction extends LookupFunction {
     @Override
     public Collection<RowData> lookup(RowData keyRow) {
         localHttpCallCounter.incrementAndGet();
+        return lookup(keyRow, client.pull(keyRow));
+    }
+
+    /** Shared row-building path: builds output rows from a pre-fetched HTTP result wrapper. */
+    private Collection<RowData> lookup(RowData keyRow, HttpRowDataWrapper httpRowDataWrapper) {
         List<RowData> outputList = new ArrayList<>();
         final int metadataArity = metadataConverters.length;
 
-        HttpRowDataWrapper httpRowDataWrapper = client.pull(keyRow);
         Collection<RowData> httpCollector = httpRowDataWrapper.getData();
 
         if (httpCollector.isEmpty() && metadataArity == 0) {
@@ -215,5 +219,27 @@ public class HttpTableLookupFunction extends LookupFunction {
             outputList.add(producedRow);
         }
         return outputList;
+    }
+
+    /**
+     * Builds an error result row for a lookup call that never produced an HTTP response (e.g.
+     * the orphan-watchdog fired on a request that exceeded the request timeout). Reuses the
+     * empty-data error-row path of {@link #lookup(RowData)} so the emitted row carries the same
+     * join-key backfill and metadata columns (call_error_string / call_completion_state) as any
+     * other failed call — the calling job can then record the timeout in its sink instead of
+     * failing the whole task.
+     *
+     * @param keyRow the lookup key row
+     * @param errorMessage human-readable reason (goes into the error-string metadata column)
+     * @return single error row (or empty list when the table declares no metadata columns)
+     */
+    public Collection<RowData> lookupError(RowData keyRow, String errorMessage) {
+        HttpRowDataWrapper errorWrapper =
+                HttpRowDataWrapper.builder()
+                        .data(Collections.emptyList())
+                        .errorMessage(errorMessage)
+                        .httpCompletionState(HttpCompletionState.EXCEPTION)
+                        .build();
+        return lookup(keyRow, errorWrapper);
     }
 }
