@@ -502,3 +502,41 @@ write 110，0 MEMBER 行）。事实确认：R2 部署时扇出修复**尚未编
 
 5. 结论：**42 运行态不含根修**（与用户缺口判断一致）；含根修交付 jar 已就绪（本轮 `306e234e…`）。
    部署/替换 42 lib/重启作业仍等待用户批准，本轮未执行任何 42 侧变更。
+
+### R4 · 大响应解析上限 + error-string 截断（2026-11-30，用户拍板）
+
+**背景（doc-main 侧实证）**：OCR 作业经 image_bytes lookup 取图片 base64，17-27MB 图 → 22.8-36.5MB
+base64 文本，超 Jackson 默认 `StreamReadConstraints.maxStringLength`（20,000,000 字符）→ 反序列化失败；
+失败路径把**完整响应体**写进 `error-string` → 单行 73MB → 写批 157MB 请求帧 → 超 Fluss
+`netty.server.max-request-size` 100MB → `TooLongFrameException` → 7 个作业 FAILED。
+
+**改动（commit `be9d852`，已推 fork `fix/lookup-polling-watchdog`）**：
+1. `HttpJsonUtils`（新增）：`maxStringLength` 提到 64MB（`67,108,864` 字符，覆盖 36.5MB base64 最坏值）；
+   `truncateErrorMessage` 截断到 4096 字符并追加 `...[truncated, original length N chars]` 标记（短消息
+   原样不动，截断可见而非静默）。
+2. 注入点：`HttpTableLookupFunction.open()` 在 `responseSchemaDecoder.open()` 之后反射取
+   `AbstractJsonDeserializationSchema.objectMapper`（protected transient，无公开访问器、无配置项）提升约束
+   ——同步与异步路径都覆盖（async 走 `decorate.open`）；`JavaNetHttpPollingClient` 自身 mapper（数组响应
+   解析用）构造时同样提升。
+3. 反射而非直接引用 shaded Jackson：connector 生产代码不得依赖非公开 Flink 类（archunit 冻结基线），
+   新增 type 引用会产生 10 条新违规；反射方案违规数 = 0，且每一步失败降级为 `false`（只损失放宽，不影响连接器）。
+
+**验证**：
+- 新增 `LargeResponseAndErrorMessageTest`（6 用例）：36MB 字符串在默认限制下抛 `IOException`(cause
+  `JsonParseException`)、同一 live mapper 注入后约束值 `20,000,000 → 67,108,864` 且完整解析 36MB；
+  两条失败路径（非 2xx / 不可反序列化）`error-string` 截断到 4KB 带标记；短消息逐字节不变；null/边界；
+  非 JSON decoder 返回 false 不抛。
+- `EnvelopeLosslessnessTest` 按新契约更新（原「byte-for-byte 不截断」→ 4KB + 标记）。
+- 全量回归 **723/723 绿**（EXIT=0），`ProductionCodeArchitectureTest` 10/10 绿、冻结基线未改动。
+
+**产物**（JDK 21，`-Dflink.version=2.3.0`）：
+| 项 | 值 |
+|---|---|
+| fat jar | `flink-sql-connector-http/target/flink-sql-connector-http-1.1-SNAPSHOT.jar` |
+| md5 | `814fcc92ec9d9654de16e3d4e7a8cd93` |
+| sha256 | `0cdbf538a901c66be51138880f8035c0694844cd8171b4f37689e7c6fe73e9bf` |
+| 大小 | 1,336,099 B |
+| 包内校验 | `HttpJsonUtils.class` 4,195 B、shaded 引用 0；`HttpTableLookupFunction` 含 `applyStreamReadConstraints`；`JavaNetHttpPollingClient` 含 `truncateErrorMessage` |
+
+**边界**：42 部署（替换 lib fat 罐 + 重启 TM）由 doc-main 负责，本会话未触碰生产；部署后需用 27MB 级
+OCR 大图作业复测「解析成功 + error-string ≤4KB」。
