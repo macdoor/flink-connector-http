@@ -22,6 +22,7 @@ import org.apache.flink.api.common.serialization.DeserializationSchema;
 import org.apache.flink.connector.http.LookupArg;
 import org.apache.flink.connector.http.clients.PollingClient;
 import org.apache.flink.connector.http.clients.PollingClientFactory;
+import org.apache.flink.connector.http.utils.HttpJsonUtils;
 import org.apache.flink.connector.http.utils.SerializationSchemaUtils;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -84,6 +85,17 @@ public class HttpTableLookupFunction extends LookupFunction {
         this.responseSchemaDecoder.open(
                 SerializationSchemaUtils.createDeserializationInitContext(
                         HttpTableLookupFunction.class));
+
+        // Flink's JSON decoder creates its ObjectMapper in open() with Jackson's default
+        // StreamReadConstraints (max string length 20,000,000 chars), which rejects lookup
+        // responses carrying multi-megabyte base64 values (e.g. a 27 MB image -> ~36.5 MB of
+        // base64). The format exposes no option for this, so raise the limit on the live mapper.
+        if (!HttpJsonUtils.applyStreamReadConstraints(this.responseSchemaDecoder)) {
+            log.warn(
+                    "No JSON ObjectMapper found on {}; the relaxed max string length ({} chars) could not be applied, so very large JSON string values may fail to deserialize.",
+                    responseSchemaDecoder.getClass().getName(),
+                    HttpJsonUtils.MAX_STRING_LENGTH);
+        }
 
         this.localHttpCallCounter = new AtomicInteger(0);
         this.client = pollingClientFactory.createPollClient(options, responseSchemaDecoder);

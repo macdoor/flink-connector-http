@@ -24,6 +24,7 @@ import org.apache.flink.connector.http.WireMockServerPortAllocator;
 import org.apache.flink.connector.http.config.HttpConnectorConfigConstants;
 import org.apache.flink.connector.http.table.lookup.querycreators.GenericJsonQueryCreator;
 import org.apache.flink.connector.http.utils.HttpHeaderUtils;
+import org.apache.flink.connector.http.utils.HttpJsonUtils;
 import org.apache.flink.connector.http.utils.SerializationSchemaUtils;
 import org.apache.flink.formats.json.JsonFormatFactory;
 import org.apache.flink.table.api.DataTypes;
@@ -71,12 +72,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <ul>
  *   <li><b>non-2xx + structured envelope</b> (100 KB): completionState=HTTP_ERROR_STATUS,
- *       statusCode echoed, error-string == body byte-for-byte, custom response header preserved,
- *       zero data rows.
+ *       statusCode echoed, error-string keeps the leading 4 KB with a truncation marker, custom
+ *       response header preserved, zero data rows.
  *   <li><b>non-2xx + empty body</b>: HTTP_ERROR_STATUS with empty error-string — nothing is
  *       fabricated.
- *   <li><b>2xx + non-JSON body</b> (100 KB): UNABLE_TO_DESERIALIZE_RESPONSE with error-string ==
- *       the raw body.
+ *   <li><b>2xx + non-JSON body</b> (100 KB): UNABLE_TO_DESERIALIZE_RESPONSE with error-string
+ *       keeping the leading 4 KB of the raw body plus a truncation marker.
  *   <li><b>ignored status code</b> (404 configured): IGNORE_STATUS_CODE with zero data rows — the
  *       lookup layer produces no fake-success row (envelope body is deliberately not surfaced for
  *       ignored codes: by design an ignored code is a miss; statusCode still recorded).
@@ -130,8 +131,9 @@ class EnvelopeLosslessnessTest {
         assertThat(wrapper.getHttpStatusCode()).isEqualTo(500);
         assertThat(wrapper.getErrorMessage())
                 .as(
-                        "structured error envelope must reach error-string byte-for-byte (no truncation)")
-                .isEqualTo(envelope);
+                        "structured error envelope must reach error-string (capped at 4 KB, truncation marked)")
+                .startsWith(envelope.substring(0, HttpJsonUtils.MAX_ERROR_MESSAGE_LENGTH))
+                .contains("truncated, original length " + envelope.length() + " chars");
         assertThat(headerValues(wrapper, TRACE_HEADER))
                 .as("response headers must be preserved in http-headers")
                 .containsExactly(TRACE_VALUE);
@@ -156,8 +158,9 @@ class EnvelopeLosslessnessTest {
                 .isEqualTo(HttpCompletionState.UNABLE_TO_DESERIALIZE_RESPONSE);
         assertThat(wrapper.getHttpStatusCode()).isEqualTo(200);
         assertThat(wrapper.getErrorMessage())
-                .as("raw non-JSON body must be preserved byte-for-byte in error-string")
-                .isEqualTo(html);
+                .as("raw non-JSON body must reach error-string (capped at 4 KB, truncation marked)")
+                .startsWith(html.substring(0, HttpJsonUtils.MAX_ERROR_MESSAGE_LENGTH))
+                .contains("truncated, original length " + html.length() + " chars");
 
         // ---------------------------------------------------------- phase 5: 2xx + valid JSON
         // (contrast)

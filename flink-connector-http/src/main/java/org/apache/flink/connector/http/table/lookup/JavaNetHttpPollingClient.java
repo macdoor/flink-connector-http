@@ -31,6 +31,7 @@ import org.apache.flink.connector.http.retry.RetryConfigProvider;
 import org.apache.flink.connector.http.status.HttpCodesParser;
 import org.apache.flink.connector.http.status.HttpResponseChecker;
 import org.apache.flink.connector.http.utils.HttpHeaderUtils;
+import org.apache.flink.connector.http.utils.HttpJsonUtils;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.util.ConfigurationException;
@@ -95,6 +96,7 @@ public class JavaNetHttpPollingClient implements PollingClient {
         this.responseBodyDecoder = responseBodyDecoder;
         this.requestFactory = requestFactory;
         this.objectMapper = new ObjectMapper();
+        HttpJsonUtils.applyStreamReadConstraints(this.objectMapper);
         this.httpPostRequestCallback = options.getHttpPostRequestCallback();
         this.options = options;
 
@@ -288,7 +290,7 @@ public class JavaNetHttpPollingClient implements PollingClient {
         if (isError) {
             return HttpRowDataWrapper.builder()
                     .data(Collections.emptyList())
-                    .errorMessage(responseBody)
+                    .errorMessage(HttpJsonUtils.truncateErrorMessage(responseBody))
                     .httpHeadersMap(response.headers().map())
                     .httpStatusCode(response.statusCode())
                     .httpCompletionState(HttpCompletionState.HTTP_ERROR_STATUS)
@@ -304,7 +306,7 @@ public class JavaNetHttpPollingClient implements PollingClient {
                     throw e;
                 }
                 httpCompletionState = HttpCompletionState.UNABLE_TO_DESERIALIZE_RESPONSE;
-                errMessage = responseBody;
+                errMessage = HttpJsonUtils.truncateErrorMessage(responseBody);
             }
             return HttpRowDataWrapper.builder()
                     .data(rowData)
