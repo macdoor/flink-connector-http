@@ -416,6 +416,30 @@ checkpoint 恢复重放（11-16/11-17 现网实录）、非 2xx/空响应/坏 JS
 **42 未复测声明**：修复效果（BIGINT 键候选行落行）在 42 上的实测验证 = doc-main 重提作业后的基线重跑，
 本会话未做。
 
+### R2b · 数组扇出根修 + 重部署（2026-11-25 07:40，用户授权沿用）
+
+**输入**：doc-main 部署验证失败回执——R2 部署件（306e234e）不含扇出实现，基线重跑仍 1:1（read 110 →
+write 110，0 MEMBER 行）。事实确认：R2 部署时扇出修复**尚未编写**（上轮只做了评估），回执表述有歧义，
+责任在本会话。
+
+**根修**（commit `737251b`，已推 fork `fix/lookup-polling-watchdog`）：
+- `lookup()` with-data 分支改为**遍历 httpCollector 逐行发射**（每行：物理字段复制 + NULL 键回填 +
+  per-call metadata 逐行补齐）——恢复 330d0b4 捐赠时的透传语义，修掉 8c36d97（FLINK-38465）引入的
+  `iterator().next()` 单行回归；
+- 同 commit 包含 R1g（键回填 + connection.timeout 默认 10s）与全部测试锚点 + 验证台账；
+- 全量回归 **717 全绿**（新增扇出后 KeyShapeMatrix/Empty200MetadataChain 等全部通过）；
+- 字节码验证：javap 实证 `Collection.iterator() → hasNext() → next()` 循环结构存在（offset 240-276）。
+
+**重部署**（软链 `/home/dict/flink/lib/` → `flink-2.4-SNAPSHOT/`）：
+- fat：`a3e89c35bf76dc1d0ee40dfa07602b1670df82c471b3f008506e7553d75e2f8b`（1,332,253 B，07:39 构建）
+- core：`9198c704cfc7159fe226ca975a256d55e097365d249401de33e24c5937f61be3`（254,018 B）
+- 传输双端 sha256 校验一致后落位；备份链：v3（`1918f7f7`）→ R1g 包（`306e234e`，被本次覆盖，/tmp 有
+  `r1g-fat.jar` 留存）→ 当前 fanout 包。
+
+**SQL 侧必需**（doc-main 基线重跑前核对）：expand lookup DDL 必须声明
+`'http.source.lookup.result-type' = 'array'`——client 层默认 single-value，不声明则仍按单值解析，
+扇出不生效。
+
 ## 验收证据登记（门禁 §6.1 第 4 项）
 
 ### P3-4 补强证据：HTTP lookup 失败 metadata 通道（2026-11-18 实测，四腿全 PASS）✅
