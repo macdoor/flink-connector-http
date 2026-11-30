@@ -64,6 +64,15 @@ import java.util.regex.Pattern;
 @Slf4j
 public class GenericJsonAndUrlQueryCreator implements LookupQueryCreator {
     private static final long serialVersionUID = 1L;
+
+    /**
+     * Maximum number of serialized-key characters copied into an exception message. A lookup row
+     * can carry a multi-megabyte base64 value (OCR image bytes: 22.8-36.5 MB of text); the full
+     * key must never travel inside an exception, because Flink's async lookup layer wraps failures
+     * with the key again and ships them to the JobManager inside {@code TaskExecutionState}.
+     */
+    private static final int KEY_PREVIEW_LENGTH = 512;
+
     private static final Pattern TEMPLATE_PLACEHOLDER_PATTERN =
             Pattern.compile(
                     Pattern.quote(HttpConnectorConfigConstants.PLACEHOLDER_START)
@@ -113,13 +122,13 @@ public class GenericJsonAndUrlQueryCreator implements LookupQueryCreator {
         final String lookupQuery;
         final Collection<LookupArg> lookupArgs = lookupRow.convertToLookupArgs(lookupDataRow);
         ObjectNode jsonObject;
+        final byte[] serializedRow = serializationSchema.serialize(lookupDataRow);
         try {
-            jsonObject =
-                    (ObjectNode)
-                            ObjectMapperAdapter.instance()
-                                    .readTree(serializationSchema.serialize(lookupDataRow));
+            jsonObject = (ObjectNode) ObjectMapperAdapter.instance().readTree(serializedRow);
         } catch (IOException e) {
-            String message = "Unable to parse the lookup arguments to json.";
+            String message =
+                    "Unable to parse the lookup arguments to json. Lookup key (truncated): "
+                            + keyPreview(serializedRow);
             log.error(message, e);
             throw new RuntimeException(message, e);
         }
@@ -249,6 +258,26 @@ public class GenericJsonAndUrlQueryCreator implements LookupQueryCreator {
             }
         }
         return mapOfJsonKeyToLookupArg;
+    }
+
+    /**
+     * Builds a bounded preview of the serialized lookup key for exception messages. Only a short
+     * prefix and the original length are kept, so a multi-megabyte lookup row (base64 image bytes)
+     * cannot be copied into an exception and, from there, into {@code TaskExecutionState}.
+     *
+     * @param serializedRow the serialized lookup row, may be {@code null}
+     * @return a preview of at most {@link #KEY_PREVIEW_LENGTH} characters plus the original length
+     */
+    private static String keyPreview(final byte[] serializedRow) {
+        if (serializedRow == null) {
+            return "null";
+        }
+        final int previewLength = Math.min(serializedRow.length, KEY_PREVIEW_LENGTH);
+        final String preview =
+                new String(serializedRow, 0, previewLength, java.nio.charset.StandardCharsets.UTF_8);
+        return serializedRow.length > KEY_PREVIEW_LENGTH
+                ? preview + "...(len=" + serializedRow.length + ")"
+                : preview;
     }
 
     private void checkOpened() {

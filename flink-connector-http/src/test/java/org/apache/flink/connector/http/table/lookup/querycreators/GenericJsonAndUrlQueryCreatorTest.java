@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -50,6 +51,7 @@ import static org.apache.flink.connector.http.table.lookup.querycreators.QueryCr
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** Test for {@link GenericJsonAndUrlQueryCreator}. */
 class GenericJsonAndUrlQueryCreatorTest {
@@ -154,6 +156,37 @@ class GenericJsonAndUrlQueryCreatorTest {
         assertThatCode(() -> creator.createLookupQuery(lookupRowData))
                 .as("a 36 MB string value must not exceed the request mapper's limit")
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void createLookupQueryFailureMessageCarriesBoundedKeyPreview() {
+        // A lookup row that cannot be parsed as JSON (here: 1 MB of non-JSON text) must not copy
+        // the whole serialized key into the exception: Flink's async lookup layer wraps failures
+        // with the key again and ships them to the JobManager inside TaskExecutionState.
+        LookupRow lookupRow = getLookupRow(KEY_1);
+        Configuration config = new Configuration();
+        config.set(LOOKUP_METHOD, "POST");
+        lookupRow.setLookupPhysicalRowDataType(DATATYPE_1);
+        GenericJsonAndUrlQueryCreator creator =
+                (GenericJsonAndUrlQueryCreator)
+                        new GenericJsonAndUrlQueryCreatorFactory()
+                                .createLookupQueryCreator(
+                                        config,
+                                        lookupRow,
+                                        getTableContext(config, RESOLVED_SCHEMA));
+
+        byte[] invalidJson = "x".repeat(1024 * 1024).getBytes(StandardCharsets.UTF_8);
+        creator.setSerializationSchema(element -> invalidJson);
+
+        Throwable thrown = catchThrowable(() -> creator.createLookupQuery(ROWDATA));
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(thrown.getMessage())
+                .as("the exception must carry a bounded preview, not the full key")
+                .startsWith(
+                        "Unable to parse the lookup arguments to json. Lookup key (truncated): ")
+                .hasSizeLessThan(1024)
+                .contains("...(len=" + invalidJson.length + ")");
     }
 
     @Test
