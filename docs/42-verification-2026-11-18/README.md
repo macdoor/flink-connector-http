@@ -598,3 +598,40 @@ archunit 违规，反射方案新增违规 = 0。
 会把完整 22MB keyRow 拼进异常（实测 TM 日志单行 22,817,281 字符 → Pekko AskTimeout 次生故障）。连接器无法
 覆盖 `final` 方法；唯一规避是 continue-on-error 开启时把任意 lookup 异常转成错误行（v4 对超时已如此），
 属语义变更，未实施。
+
+### R5 item 2 · 异常 key 预览截断（2026-11-30，commit e4451db）
+
+**实测更正（TM 日志原文）**：任务书假设「`GenericJsonAndUrlQueryCreator` 抛 `RuntimeException(message, e)`
+时 lookup key 原样进异常」不成立——连接器自身消息 84 字符 + `StreamConstraintsException` 120 字符。22MB key
+的实际载体是 **Flink 核心**（`flink-dict-taskexecutor-38-cmtt-dict-42.log` 第 4928/4949 行，另 `.log.3`
+轮转 6 处同形态）：
+
+- `AsyncWaitOperator$ResultHandler.completeExceptionally`：`Could not complete the stream element: Record @
+  (undef) : +I(...)`，单行 22,817,436 字符；
+- `AsyncLookupFunction.eval`：`Failed to asynchronously lookup entries with key '+I(...)'`，单行
+  22,817,280 字符。
+
+`AsyncLookupFunction.eval` 是 `final`，连接器无法覆盖；这两处才是 `TaskExecutionState` 膨胀的来源。
+
+**改动（仅诊断，不改语义）**：`GenericJsonAndUrlQueryCreator.createLookupQuery` 失败消息追加
+`Lookup key (truncated): <序列化行前 512 字节>...(len=<序列化字节数>)`；序列化行只做有界前缀拷贝，
+连接器自身异常文本 ≤ ~600 字符，不再出现连接器侧无界文本。
+
+**边界（如实）**：本改动**不能**阻止 Flink 核心把完整 keyRow 拼进 `TaskExecutionState`。真正规避只有
+「continue-on-error 开启时把 lookup 异常转错误行」的语义变更（v4 对超时已如此），补丁形态已在本节记录、
+**未实施**（需批准）：`JavaNetHttpPollingClient.queryAndProcess` 把 `requestFactory.buildLookupRequest`
+包进 try/catch，`continueOnError=true` 时返回 `EXCEPTION` wrapper（errorMessage 走 4KB 截断），否则原样抛出。
+
+**验证**：`GenericJsonAndUrlQueryCreatorTest.createLookupQueryFailureMessageCarriesBoundedKeyPreview`
+（1MB 非 JSON 键 → 消息 <1024 字符且含 `...(len=1048576)`）；全量回归 **726/726 绿**（EXIT=0，含
+archunit 10/10、TestCodeArchitecture 2/2），冻结基线未改。
+
+**产物**（JDK 21，`-Dflink.version=2.3.0`）：
+
+| 项 | 值 |
+|---|---|
+| fat jar | `flink-sql-connector-http/target/flink-sql-connector-http-1.1-SNAPSHOT.jar` |
+| md5 | `aa7459870278a1a6c0a9e65031f59693` |
+| sha256 | `bdcd4467778e3f54256f4cc01075398afc70c3cafc9e32bc5074234b6dcb2b87` |
+| 大小 | 1,336,828 B |
+| 与 R6 包（c8c2baac）逐 class 对照 | 仅 1 个条目不同：`GenericJsonAndUrlQueryCreator.class`（12,026 → 12,690 B，含 `Lookup key (truncated)` / `...(len=` 常量）；其余 663 条目字节一致 |
