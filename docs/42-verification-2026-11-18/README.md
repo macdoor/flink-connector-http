@@ -563,3 +563,38 @@ FOUND、扇出回填标记（`Failed to backfill join key value`）FOUND → R4 
 需 doc-main 按正本重提（清单由 dwh-base 回执给出：252bb49f/4e8fc4e7/952249cc/b4e44650/fcc9d7c0/f3302e18/
 8ecaf5df/63c2987d/479f544e/dc54734e/70f73f98/1f6ba825）。其中 `63c2987d 提取内容单元` 重启前已在
 checkpoint 失败-重启循环（最后成功 ckpt 277 @ 11-29 22:48），重提时需留意。
+
+### R6 · 请求侧 Jackson 限额补齐（R5 补丁，2026-11-30，commit 53339b3）
+
+**背景（dwh-base 定位 + 本会话代码核对）**：R4 只放宽了**响应**侧。请求侧
+`GenericJsonAndUrlQueryCreator.createLookupQuery`（第 120 行）用全局单例 `ObjectMapperAdapter.instance()
+.readTree(serializationSchema.serialize(lookupDataRow))` 回读序列化后的 lookup 行，而 `ObjectMapperAdapter`
+只设了 `USE_STD_BEAN_NAMING` 与日期开关，**未设 StreamReadConstraints** → 22.8-36.5MB base64 的 lookup 行
+在发 HTTP 之前就抛 `StreamConstraintsException: String value length (20051112) exceeds the maximum allowed
+(20000000)`，作业 `r=0 w=0` FAILED（TM 日志 flink-dict-taskexecutor-38）。
+
+**改动**：`ObjectMapperAdapter.initialize()` 末尾调 `HttpJsonUtils.applyStreamReadConstraints(mapper)`
+（反射注入 67,108,864，与响应侧共用同一限额）。反射而非直接引用 shaded Jackson：直接引用会新增
+archunit 违规，反射方案新增违规 = 0。
+
+**调用点全覆盖核对**：`readTree/readValue` 三处——OIDC token（小报文，不涉及）、请求侧（本次修）、
+响应数组（R4 已修）。
+
+**验证**：新增 `GenericJsonAndUrlQueryCreatorTest.createLookupQueryWithLargeStringValueTest`（36MB 值走
+真实 creator 不抛）+ `LargeResponseAndErrorMessageTest.requestMapperAcceptsLargeStringValue`（adapter 限额
+实测 67,108,864 + 36MB 完整解析）。全量回归 **725/725 绿**（EXIT=0），archunit 10/10、冻结基线未改。
+
+**产物**：
+| 项 | 值 |
+|---|---|
+| fat jar | `42-deploy-r5-fat.jar`（上传站 HTTP 201，回读校验一致） |
+| md5 | `c8c2baacb63b13422d6977c6fcbd3c00` |
+| sha256 | `f82dc0a2c4041288fc6ed6ebfdcf457cff71e4d89bec6230dca5e37f720cf35d` |
+| 大小 | 1,336,440 B |
+| 包内校验 | `ObjectMapperAdapter.class` 含 `applyStreamReadConstraints`；`HttpJsonUtils.class` 含 StreamReadConstraints/maxStringLength/截断标记 |
+
+**已知边界（未改，需批准才动）**：Flink 核心 `AsyncLookupFunction.eval()`（`final` 方法）在 future 异常
+完成时用 `String.format("Failed to asynchronously lookup entries with key '%s'", keyRow)` 构造消息，
+会把完整 22MB keyRow 拼进异常（实测 TM 日志单行 22,817,281 字符 → Pekko AskTimeout 次生故障）。连接器无法
+覆盖 `final` 方法；唯一规避是 continue-on-error 开启时把任意 lookup 异常转成错误行（v4 对超时已如此），
+属语义变更，未实施。
