@@ -48,6 +48,7 @@ import static org.apache.flink.connector.http.table.lookup.querycreators.Generic
 import static org.apache.flink.connector.http.table.lookup.querycreators.GenericJsonAndUrlQueryCreatorFactory.REQUEST_URL_MAP;
 import static org.apache.flink.connector.http.table.lookup.querycreators.QueryCreatorUtils.getTableContext;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link GenericJsonAndUrlQueryCreator}. */
@@ -128,6 +129,31 @@ class GenericJsonAndUrlQueryCreatorTest {
         // THEN - no lookup query
         assertThat(createdQuery.getLookupQuery()).isEqualTo("");
         assertThat(createdQuery.getPathBasedUrlParameters()).isEqualTo(Map.of(KEY_1, VALUE));
+    }
+
+    @Test
+    public void createLookupQueryWithLargeStringValueTest() {
+        // 36 MB value (OCR image bytes as base64) must survive request serialization: the request
+        // mapper re-parses the serialized row (ObjectMapperAdapter.readTree) and used to reject
+        // anything above Jackson's default 20,000,000-char limit, so the HTTP call never happened.
+        LookupRow lookupRow = getLookupRow(KEY_1);
+        Configuration config = new Configuration();
+        config.set(LOOKUP_METHOD, "POST");
+        lookupRow.setLookupPhysicalRowDataType(DATATYPE_1);
+        GenericJsonAndUrlQueryCreator creator =
+                (GenericJsonAndUrlQueryCreator)
+                        new GenericJsonAndUrlQueryCreatorFactory()
+                                .createLookupQueryCreator(
+                                        config,
+                                        lookupRow,
+                                        getTableContext(config, RESOLVED_SCHEMA));
+
+        String largeValue = "A".repeat(36 * 1024 * 1024);
+        GenericRowData lookupRowData = GenericRowData.of(StringData.fromString(largeValue));
+
+        assertThatCode(() -> creator.createLookupQuery(lookupRowData))
+                .as("a 36 MB string value must not exceed the request mapper's limit")
+                .doesNotThrowAnyException();
     }
 
     @Test

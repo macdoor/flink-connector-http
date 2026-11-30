@@ -23,6 +23,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.http.WireMockServerPortAllocator;
 import org.apache.flink.connector.http.config.HttpConnectorConfigConstants;
 import org.apache.flink.connector.http.table.lookup.querycreators.GenericJsonQueryCreator;
+import org.apache.flink.connector.http.table.lookup.querycreators.ObjectMapperAdapter;
 import org.apache.flink.connector.http.utils.HttpHeaderUtils;
 import org.apache.flink.connector.http.utils.HttpJsonUtils;
 import org.apache.flink.connector.http.utils.SerializationSchemaUtils;
@@ -35,6 +36,7 @@ import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
 import org.apache.flink.table.types.DataType;
 
+import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -174,6 +176,24 @@ class LargeResponseAndErrorMessageTest {
         assertThat(HttpJsonUtils.applyStreamReadConstraints(plainDecoder))
                 .as("no ObjectMapper on the decoder -> reported, not thrown")
                 .isFalse();
+    }
+
+    @Test
+    void requestMapperAcceptsLargeStringValue() throws Exception {
+        // The request path re-parses the serialized lookup row with the shared adapter mapper
+        // (GenericJsonAndUrlQueryCreator.createLookupQuery -> ObjectMapperAdapter.instance()
+        // .readTree). It must carry the same relaxed limit as the response path, otherwise a
+        // lookup row carrying a 36 MB base64 value fails before any HTTP call is made.
+        ObjectMapper requestMapper = ObjectMapperAdapter.instance();
+        assertThat(requestMapper.getFactory().streamReadConstraints().getMaxStringLength())
+                .as("request-side mapper must carry the raised max string length")
+                .isEqualTo(HttpJsonUtils.MAX_STRING_LENGTH);
+
+        String json = "{\"image_uri\":\"" + "B".repeat(LARGE_STRING_CHARS) + "\"}";
+        JsonNode node = requestMapper.readTree(json.getBytes(StandardCharsets.UTF_8));
+        assertThat(node.get("image_uri").asText())
+                .as("36 MB string value must survive request-side parsing in full")
+                .hasSize(LARGE_STRING_CHARS);
     }
 
     // ---------------------------------------------------------------------------------------

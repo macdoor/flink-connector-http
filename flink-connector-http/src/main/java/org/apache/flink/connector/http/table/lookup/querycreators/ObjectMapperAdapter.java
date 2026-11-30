@@ -17,13 +17,18 @@
 
 package org.apache.flink.connector.http.table.lookup.querycreators;
 
+import org.apache.flink.connector.http.utils.HttpJsonUtils;
+
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.MapperFeature;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.SerializationFeature;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.json.JsonMapper;
 
+import lombok.extern.slf4j.Slf4j;
+
 /** Centralizes the use of {@link ObjectMapper}. */
+@Slf4j
 public class ObjectMapperAdapter {
     private static final ObjectMapper MAPPER = initialize();
 
@@ -33,6 +38,16 @@ public class ObjectMapperAdapter {
         mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         mapper.disable(SerializationFeature.WRITE_DATES_WITH_ZONE_ID);
         mapper.disable(DeserializationFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE);
+        // The request path re-parses the serialized lookup row with this mapper
+        // (GenericJsonAndUrlQueryCreator.createLookupQuery -> readTree). A lookup row carrying a
+        // multi-megabyte base64 value (OCR image bytes: 17-27 MB binary -> 22.8-36.5 MB of text)
+        // exceeds Jackson's default max string length (20,000,000 chars) right here, before any
+        // HTTP call is made, and the lookup fails with "Unable to parse the lookup arguments to
+        // json". Apply the same relaxation the response side uses.
+        if (!HttpJsonUtils.applyStreamReadConstraints(mapper)) {
+            log.warn(
+                    "Could not raise the JSON max string length on the request mapper; lookups carrying very large string values will fail to serialize.");
+        }
         return mapper;
     }
 
