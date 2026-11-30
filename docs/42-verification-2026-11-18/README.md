@@ -540,3 +540,26 @@ base64 文本，超 Jackson 默认 `StreamReadConstraints.maxStringLength`（20,
 
 **边界**：42 部署（替换 lib fat 罐 + 重启 TM）由 doc-main 负责，本会话未触碰生产；部署后需用 27MB 级
 OCR 大图作业复测「解析成功 + error-string ≤4KB」。
+
+### R5 · R4 包部署 42（2026-11-30 09:06，dwh-base 执行，用户指示）
+
+**部署**：fat 罐 `0cdbf538…`（1,336,099 B）落 `/home/dict/flink/lib/flink-sql-connector-http-1.1-SNAPSHOT.jar`
+（软链 → flink-2.4-SNAPSHOT），属主 dict:dict；备份 `.bak-20261130-r4`（1,333,491 B）。
+
+**本会话独立复核（非转述）**：
+- lib sha256 实测 `0cdbf538a901c66be51138880f8035c0694844cd8171b4f37689e7c6fe73e9bf`，与交付值一致；
+  lib 内 connector-http 条目 = 1 个活罐 + 3 个 `.bak`（不在 classpath）。
+- JM 2391690 / TM 2392198 / GW 2392939：`/proc/<pid>/cmdline` 新罐各 1 次、`.bak` 各 0 次。
+- REST `/v1/jobs/overview` → `{"jobs":[]}`。
+
+**台账更正（重要）**：替换前在位 jar **不是** R2b 包 `a3e89c35`（1,332,253 B），而是 doc-main 的 v4 包
+`208be9f`（md5 `b6f92b1b60393ff091fb3e8e72bade83`，sha256 `2a874799…`，1,333,491 B，11-28 12:31 部署）——
+R2b 包已被 v4 部署覆盖，此前台账「42 在位 a3e89c35」的记录已失效，此处更正。
+
+**无回退核对**：`git merge-base --is-ancestor 208be9f be9d852` 成立；R4 包内 v4 orphan-watchdog 标记
+FOUND、扇出回填标记（`Failed to backfill join key value`）FOUND → R4 = v4 + R2b 扇出 + R4 两处修复。
+
+**作业影响**：42 为 `high-availability.type: NONE`，JM 重启后 12 个 RUNNING 作业全部丢失且不自动恢复，
+需 doc-main 按正本重提（清单由 dwh-base 回执给出：252bb49f/4e8fc4e7/952249cc/b4e44650/fcc9d7c0/f3302e18/
+8ecaf5df/63c2987d/479f544e/dc54734e/70f73f98/1f6ba825）。其中 `63c2987d 提取内容单元` 重启前已在
+checkpoint 失败-重启循环（最后成功 ckpt 277 @ 11-29 22:48），重提时需留意。
